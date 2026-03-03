@@ -39,7 +39,7 @@ set.seed(123)
 
 # Location where the results are stored --- CHANGE THIS
 outputdir <- 
-"f:/"
+"d:/"
 
 
 ################################################################################
@@ -157,10 +157,10 @@ Estimate_forest <- function(d.train,tuned_params=NA, ntree=500){
 # Hyperparameters can be stated in "tuned_params"
 # default values are used if empty.  
     if (is.na(tuned_params[1])){
-    rf_model <- randomForest(Y ~ ., data = d.train[, colnames(d.train)!= "beid"], 
+    rf_model <- randomForest(Y ~ ., data = d.train, 
                              ntree = ntree,na.action = na.roughfix)
   } else {
-    rf_model <- randomForest(Y ~ ., data = d.train[, colnames(d.train)!= "beid"], 
+    rf_model <- randomForest(Y ~ ., data = d.train, 
                              ntree = ntree, na.action = na.roughfix, 
                              mtry= tuned_params$opt_mtry, 
                              nodesize=as.numeric(tuned_params$opt_nodesize))
@@ -317,13 +317,19 @@ Derive_forest_results_Sirus <- function(sirus_model,train_data ,test_data,
 ################################################################################
 # Step 1: Read and prepare <FAKE> data
 ################################################################################
-# Create fake data for two years: 2023 and 2024
-# We use a data frame, where Y is the target variabele (1 correction, 0 no corr.)
+# Requirements:
+# -Target variables should be named Y.  Data type should be factors with two levels: TRUE and FALSE
+# -All other variables than Y are features used in the model
+# -Features can be numeric or factors
+
+# Below, we create fake data for two years: 2023 and 2024
+# We use a data frame, where Y is the target variabele, where TRUE means correction and FALSE no corr.)
 # The other variables are numerical or categorical features
 # these are derived from normal and binary distributions
 
+
 # target variable 2023 (binary)
-Y23 <-  rbinom(n=5000, size=1, prob=0.55)  
+Y23 <-  as.logical(rbinom(n=5000, size=1, prob=0.55))  
 
 # Numerical features 2023
 N1 <-  rnorm (5000, mean =1000, sd = 100) + Y23 * rnorm (5000, mean = 50, sd = 50) 
@@ -350,7 +356,7 @@ d23 <- data.frame(Y=as.factor(Y23), num.1=N1, num.2=N2, num.3=N3, num.4=N4, num.
 
 ######### Data for 2024
 # target variable
-Y24 <-  rbinom(n=6000, size=1, prob=0.65)  
+Y24 <-  as.logical(rbinom(n=6000, size=1, prob=0.65))  
 
 # Numerical features 2024 -- parameters slightly different from 2023
 N1 <- rnorm (6000, mean =1050, sd = 100) + Y24  * rnorm (6000, mean = 60, sd = 50) 
