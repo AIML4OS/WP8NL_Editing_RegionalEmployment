@@ -38,10 +38,10 @@ library(sirus)
 set.seed(123)
 
 # Location where the results are stored --- CHANGE THIS
-outputdir <- 
-"d:/"
+outputdir <- "f:/"
 
-
+#number of bootstrapreplicates
+N_bootstrap <- 200
 ################################################################################
 #
 # FUNCTIONS
@@ -53,75 +53,141 @@ outputdir <-
 ################################################################################
 # We cannot publish data. Fake data are used instead -- see below
 
+# functions for creating bootstrap samples
+# create one bootstrap replicate
+Create_Bootstrap_replication <- function (d) {
+  return(d[sample(nrow(d), replace = TRUE),] )
+}   
+
+Create_Bootstrap_traintest <- function(d, N_bootstrap=200){
+  # creates train and testdata for all bootstrap replications of d and 
+  # stores them into Traindata and Testdata
+  # the testdata are oob-samples
+  #initialise objects for test sets for all bootstrap replications
+  Testdata <- vector(mode = "list", length = N_bootstrap)
+  #initialise objects for train sets for all bootstrap replications
+  Traindata <- vector(mode = "list", length = N_bootstrap)
+  for (bs in 1: N_bootstrap){
+    continue <- TRUE
+    while (continue) {
+      d.bs <- Create_Bootstrap_replication (d)
+      Traindata [[bs]] <- d.bs
+      Testdata  [[bs]] <- d[ !(d$ID %in% d.bs$ID),]
+      continue <-  nrow(Testdata[[bs]])==0
+    }
+  }  
+  return(list(Traindata=Traindata, Testdata=Testdata))  
+}
+
+
 ################################################################################
 # Functions for Step 2: Decision Trees using rpart-package
 ################################################################################
 # Functions for estimating and saving results of decision trees from the rpart 
 # package
 
-Estimate_tree <- function(d.train, tuned_params=NA){
-  # This function estimates a tree. 
-  # Hyperparameters can be given in 'tuned_params', default values are chosen if empty. 
-  if (is.na(tuned_params[1])) {
-    tree_model <- rpart(Y ~ ., 
-                        data = d.train,
-                        method = "class",  # For classification
-                        control = rpart.control(minsplit = 10, cp = 0.01))
-  } else {
-    tree_model <- rpart(Y ~ ., 
-                        data = d.train,
-                        method = "class",  # For classification
-                        control = tuned_params$x)
-  }
-  return (tree_model)
+
+Estimate_trees <- function(Traindata, tuned_params=NA, usePruning=TRUE){
+  # This function estimates a tree for each bootstrap sample in Traindata
+  #  Hyperparameters can be given in 'tuned_params', default values are chosen if empty. 
+  N_bootstrap <- length(Traindata)
+  Estimated_Trees <- vector(mode = "list", length = N_bootstrap)
+  for (bs in 1: N_bootstrap){
+    if (is.na(tuned_params[1])) {
+      Estimated_Trees[[bs]] <- rpart(Y ~ ., 
+                                     data = Traindata[[bs]][, colnames( Traindata[[bs]])!= "ID"],
+                                     method = "class",  # For classification
+                                     control = rpart.control(minsplit = 10, cp = 0.01))
+    } else {
+      Estimated_Trees[[bs]] <- rpart(Y ~ ., 
+                                     data =  Traindata[[bs]][, colnames( Traindata[[bs]])!= "ID"],
+                                     method = "class",  # For classification
+                                     control = tuned_params$x)
+      
+    }
+    if (usePruning) { Estimated_Trees[[bs]] <- Prune_Tree(Estimated_Trees[[bs]])}
+  }  
+  return (Estimated_Trees)
 }
 
 Plot_tree <- function (tree_model, Year, Type){
   # This function plots an estimated tree and saves it.
-  fname = paste0("DATA", Year, "_plottree_", Type, ".png")
+  fname = paste0("OUT", Year, "_plottree_", Type, ".png")
   png(file=fname)
-  plot_untuned_tree<-rpart.plot(tree_model, box.palette = "auto", nn = TRUE,
-                                roundint=FALSE)
+  plot_untuned_tree<-rpart.plot(tree_model, box.palette = "auto", nn = TRUE, roundint=FALSE)
   dev.off()
 }
 
-Save_VarImportance_tree <- function(tree_model, Year, Type){
+Save_VarImportance_tree <- function(Tree_models, Year, Type, UseAverage=TRUE){
   #This function stores variable importance
-  fname = paste0("DATA", Year, "_varimportance_",Type,".csv")
-  write.csv2(tree_model$variable.importance, fname)
+  #if UseAverage=TRUE, the average importance is computed over all bootstrapsamples
+  if (UseAverage){
+    Importances.BS <- unlist(sapply(Tree_models, function(x) {x$variable.importance}, simplify = TRUE))
+    Importances.BS <- data.frame(var=names(Importances.BS), importance=(Importances.BS))
+    Importances.BS <- aggregate(importance~var, mean, data=Importances.BS)
+    Importances.BS <-  Importances.BS [order(Importances.BS$importance, decreasing = TRUE),]
+  } else { Importances.BS <- Tree_models[[1]]$variable.importance }
+  fname = paste0("OUT", Year, "_varimportance_",Type,".csv")
+  write.csv2(Importances.BS, fname)
 }
 
-Save_ConfusionMatrix <- function(tree_model, test_data, Model_Year, Data_Year, 
-                                 Type) {
-  # This function stores the confusion matrix and accuracy.
-  # Input is an estimated model and testdata.
-  predictions <- predict(tree_model, test_data, type = "class")
-  Confus <- confusionMatrix(predictions, as.factor(test_data$Y))
-  Confustab <- Confus$table
-  Confusacc <- Confus$overall[1]
-  fname = paste0("DATA", Data_Year, "_confusionMatrix_", Type, 
-                 "_Modelfrom_", Model_Year ,".csv")
-  write.csv2(Confustab, fname)
-  fname = paste0("DATA", Data_Year, "_accuracy_", Type, 
-                 "_Modelfrom_", Model_Year ,".csv")
-  write.csv2(Confusacc, fname)
-}
-
-Derive_tree_results <- function(tree_model, test_data, Model_Year, Data_Year, 
-                                Type, OnlyConfusionMatrixResults=FALSE){
-  # Function to save all kind of results from estimated tree. 
-  if (OnlyConfusionMatrixResults==FALSE) {
-    Plot_tree  (tree_model, Year=Model_Year, Type)
-    Save_VarImportance_tree (tree_model, Year=Model_Year, Type)
+Save_ConfusionResults <- function(Tree_models, Testdata, Model_Year, Data_Year, 
+                                  Type, TargetType="class", prob_bound=NA) {
+  # This function summarizes the confusion matrix and accuracy from a bootstrapprocedure
+  nrep <- length(Tree_models) #number of bootstrapreplications
+  #Create predictions and confusionmatrices for each bootstrapreplication
+  Predictions <- vector(mode = "list", length = nrep)
+  ConfusionMatrices <- vector(mode = "list", length = nrep)
+  for (bs in 1:nrep){
+    Predictions[[bs]] <-        predict(Tree_models[[bs]], Testdata[[bs]], type = TargetType)
+    if (TargetType == "prob") {
+      imputations <- ifelse(Predictions[[bs]][, "TRUE"] > prob_bound, TRUE, FALSE)
+      ConfusionMatrices[[bs]]<- confusionMatrix(as.factor(imputations), as.factor(Testdata[[bs]]$Y))
+    } else {
+      ConfusionMatrices[[bs]] <-  confusionMatrix(Predictions[[bs]], as.factor(Testdata[[bs]]$Y))
+    }
   }
-  Save_ConfusionMatrix (tree_model, test_data, Model_Year, Data_Year, Type) 
+  #average confusionmatrix, underbound, upperbound
+  Confustab  <- lapply(ConfusionMatrices, function(x) {x$table})
+  Confusmean <- apply(simplify2array(Confustab), 1:2, mean)
+  
+  #average accuracy, underbound, upperbound  
+  Accs   <-    simplify2array(lapply(ConfusionMatrices, function(x) {x$overall[1]}))
+  Accsmean <-  mean(Accs)  
+  AccsUnderb <- quantile(Accs, 0.025)
+  AccsUpperb <- quantile(Accs, 0.975)
+  AccsInterval <- cbind(AccsUnderb, Accsmean, AccsUpperb)
+  
+  #recall / sensitivity:  average underbound upperbound
+  Recs   <-    simplify2array(lapply(ConfusionMatrices, function(x) {x$byClass[2]}))
+  Recsmean <-  mean(Recs)  
+  RecsUnderb <- quantile(Recs, 0.025)
+  RecsUpperb <- quantile(Recs, 0.975)
+  RecsInterval <- cbind(RecsUnderb, Recsmean, RecsUpperb)
+  
+  #save 
+  fname = paste0("OUT", Data_Year, "_confusionMatrix_", Type, "_Modelfrom_", Model_Year ,".csv")
+  write.csv2(Confusmean, fname)
+  fname = paste0("OUT", Data_Year, "_accuracy_", Type, "_Modelfrom_", Model_Year ,".csv")
+  write.csv2(AccsInterval, fname)
+  fname = paste0("OUT", Data_Year, "_recall_", Type, "_Modelfrom_", Model_Year ,".csv")
+  write.csv2(RecsInterval, fname)
+}
+
+Derive_tree_results <- function(Tree_models, Testdata , Model_Year, Data_Year, Type, OnlyConfusionMatrixResults=FALSE){
+  # Function to save all kind of results from estimated trees
+  if (OnlyConfusionMatrixResults==FALSE) {
+    Plot_tree  (Tree_models[[1]], Year=Model_Year, Type) # plots first estimated tree
+    Save_VarImportance_tree (Tree_models, Year=Model_Year, Type, UseAverage=TRUE)
+  }
+  Save_ConfusionResults (Tree_models, Testdata, Model_Year, Data_Year, Type) 
 }
 
 Tune_Parameters_Tree <- function(d.train, maxit=200) {
   #Function for hyperparameter tuning with a random search 
   parallelStartSocket(5)
-  TTask <- makeClassifTask (data = d.train, target = "Y") 
-  tree <-  makeLearner("classif.rpart")
+  TTask <- makeClassifTask (data = d.train[,colnames(d.train)!="ID"], target = "Y") 
+  tree <- makeLearner("classif.rpart")
   # Define the hyperparameter space for tuning
   treeParamSpace <- makeParamSet(
     makeIntegerParam("minsplit", lower = 5, upper = 20),
@@ -139,12 +205,12 @@ Tune_Parameters_Tree <- function(d.train, maxit=200) {
 }
 
 Prune_Tree <- function(tree_model) {
-  # this function prunes an estimated tree. It reduces tree depth for a better 
-  # test performance
+  #this function prunes an estimated tree. It reduces tree depth for a better testperformance
   optimal_cp <- tree_model$cptable[which.min(tree_model$cptable[, "xerror"]), "CP"]
   pruned_tree <- prune(tree_model, cp = optimal_cp)
   return (pruned_tree)
 } 
+
 
 ################################################################################
 # Functions for Step 3a: Random forests - randomForest package 
@@ -152,46 +218,58 @@ Prune_Tree <- function(tree_model) {
 # Functions for estimating and saving results of randomforests using the 
 # randomForest package
 
-Estimate_forest <- function(d.train,tuned_params=NA, ntree=500){
-# function estimates random forest model. 
-# Hyperparameters can be stated in "tuned_params"
-# default values are used if empty.  
+Estimate_forests <- function(Traindata,tuned_params=NA){
+  # This function estimates a random forest for each bootstrap sample in Traindata
+  #  Hyperparameters can be given in 'tuned_params', default values are chosen if empty. 
+  N_bootstrap <- length(Traindata)  
+  Estimated_Forests <- vector(mode = "list", length = N_bootstrap)
+  for (bs in 1: N_bootstrap){
     if (is.na(tuned_params[1])){
-    rf_model <- randomForest(Y ~ ., data = d.train, 
-                             ntree = ntree,na.action = na.roughfix)
-  } else {
-    rf_model <- randomForest(Y ~ ., data = d.train, 
-                             ntree = ntree, na.action = na.roughfix, 
-                             mtry= tuned_params$opt_mtry, 
-                             nodesize=as.numeric(tuned_params$opt_nodesize))
-  }
-  return (rf_model)
+      Estimated_Forests[[bs]] <- randomForest(Y ~ ., data = Traindata[[bs]]
+                                              [, colnames(Traindata[[bs]])!= "ID"], 
+                                              ntree = 500,na.action = na.roughfix)
+    } else {
+      Estimated_Forests[[bs]] <- randomForest(Y ~ ., data = Traindata[[bs]]
+                                              [, colnames(Traindata[[bs]])!= "ID"],
+                                              ntree = 500,na.action = na.roughfix, 
+                                              mtry= tuned_params$opt_mtry, 
+                                              nodesize=as.numeric(tuned_params$opt_nodesize))
+    }
+  }  
+  return (Estimated_Forests)
 }
 
-Save_VarImportance_forest <- function(rf_model, Year, Type){
-  #Stores variable importance
-  imp<-importance(rf_model)
-  fname = paste0("DATA", Year, "_varimportance_",Type,".csv")
-  write.csv2(imp[order(imp,decreasing = T),,drop=F], fname)
+
+Save_VarImportance_forest <- function(Forest_models, Year, Type, UseAverage=TRUE){
+  #This function stores variable importance
+  #if UseAverage=TRUE, the average importance is computed over all bootstrapsamples
+  if (UseAverage){
+    Importances.BS <- ((sapply(Forest_models, function(x) {importance(x)}, simplify = FALSE)))
+    Importances.BS <- do.call("rbind", Importances.BS)
+    Importances.BS <- data.frame(var=rownames(Importances.BS), importance=(Importances.BS[,1]))
+    Importances.BS <- aggregate(importance~var, mean, data=Importances.BS)
+    Importances.BS <-  Importances.BS [order(Importances.BS$importance, decreasing = TRUE),]
+  } else { Importances.BS <- importance(Forest_models[[1]]) }
+  fname = paste0("OUT", Year, "_varimportance_",Type,".csv")
+  write.csv2(Importances.BS, fname)
 }
 
-Derive_forest_results <- function(train_data, rf_model, test_data, Model_Year, 
-                                  Data_Year, Type,
-                                  OnlyConfusionMatrixResults=FALSE){
-  # saves all kind of results from estimated forest 
-  #trick to avoid error messages
-  test_data <- rbind(train_data[1, ] , test_data)
-  test_data <- test_data[-1,]
+
+Derive_forest_results <- function( Forest_models, Testdata, Model_Year, Data_Year, 
+                                   Type, OnlyConfusionMatrixResults=FALSE,
+                                   TargetType="class", prob_bound=NA){
+  # Function to save all kind of results from estimated forest 
   if (OnlyConfusionMatrixResults==FALSE) {
-    Save_VarImportance_forest (rf_model, Year=Model_Year, Type)
+    Save_VarImportance_forest (Forest_models, Year=Model_Year, Type, UseAverage=TRUE)
   }
-  Save_ConfusionMatrix (rf_model, test_data, Model_Year, Data_Year, Type) 
+  Save_ConfusionResults (Forest_models, Testdata, Model_Year, Data_Year, Type,
+                         TargetType, prob_bound=prob_bound) 
 }
 
 Tune_Parameters_Forest <- function (d.train, maxit=200){
   #Function for hyperparameter tuning with a random search 
   parallelStartSocket(5)
-  TTask <- makeClassifTask(data = d.train[, colnames(d.train)!= "beid"], target = "Y")
+  TTask <- makeClassifTask(data = d.train[, colnames(d.train)!= "ID"], target = "Y")
   tree <- makeLearner("classif.randomForest")
   # Define the hyperparameter space for tuning
   treeParamSpace <- makeParamSet(
@@ -207,37 +285,10 @@ Tune_Parameters_Forest <- function (d.train, maxit=200){
                               control = randSearch)
   parallelStop()
   # additional tuning for mtry
-  TRF<-tuneRF(x=na.roughfix(d.train[, !(colnames(d.train) %in% c( "Y", "beid"))]), 
-              y=d.train[, colnames(d.train)== "Y"],
-              mtryStart=as.numeric(tunedTreePars$x["mtry"]),stepFactor=0.5, 
-              improve=1e-5, ntree=500, doBest=TRUE,
-              nodesize=as.numeric(tunedTreePars$x["nodesize"]),plot=F)
+  TRF<-tuneRF(x=na.roughfix(d.train[, !(colnames(d.train) %in% c( "Y", "ID"))]), y=d.train[, colnames(d.train)== "Y"],mtryStart=as.numeric(tunedTreePars$x["mtry"]),stepFactor=0.5, improve=1e-5, ntree=500, doBest=TRUE,nodesize=as.numeric(tunedTreePars$x["nodesize"]),plot=F)
   opt_mtry <- TRF$mtry
   opt_nodesize <- tunedTreePars$x$nodesize
   return(list(opt_mtry=opt_mtry,opt_nodesize=opt_nodesize))
-}
-
-Save_ConfusionMatrix_probabilities <- function(rf_model,train_data ,test_data, 
-                                               Model_Year, Data_Year, Type, 
-                                               prob_bound) {
-  # This function stores the confusion matrix and accuracy.
-  # Input is an estimated model and testdata.
-  #trick to ensure that train and test data have exactly the same structure
-  test_data <- rbind(train_data[1, ] , test_data)
-  test_data <- test_data[-1,]
-  # predict values for the test set
-  predictions <- data.frame(predict(rf_model, test_data, type = "prob"))
-  imputations <- ifelse(predictions$TRUE. > prob_bound, TRUE, FALSE)
-  # derive confusionmatrix
-  Confus <- confusionMatrix(as.factor(imputations), as.factor(test_data$Y))
-  Confustab <- Confus$table
-  Confusacc <- Confus$overall[1]
-  #store confusionmatrix
-  fname = paste0("DATA", Data_Year, "_confusionMatrix_", Type, "_Modelfrom_", Model_Year ,".csv")
-  write.csv2(Confustab, fname)
-  #store accuracy
-  fname = paste0("DATA", Data_Year, "_accuracy_", Type, "_Modelfrom_", Model_Year ,".csv")
-  write.csv2(Confusacc, fname)
 }
 
 ################################################################################
@@ -246,66 +297,69 @@ Save_ConfusionMatrix_probabilities <- function(rf_model,train_data ,test_data,
 # Functions for estimating and saving results of randomforests using the Sirus package
 # The Sirus package implements methods for retrieving decision rules from estimated forests
 
-Estimate_Forest_with_Sirus <- function (d.train, ncv=10, number_of_rules=NA){
-# This function estimates a random forest model with the aim of decision rule generation
-# There are two possibilities:
-# 1) user specifies a given number of rules (10 for instance) or
-# 2) Number of rules is determined automatically. 
-#    First a threshold parameter p0 is estimated by cross-validation. 
-#    This is used to derive a number of rules.
-#    Here, ncv is the number of repetitions of a cross-validation: 
-#    10 is recommended for robust estimation. Smaller values are faster.
-# If 'number_of_rules' is NA, then the second option is applied, otherwise the 
-# first option is chosen.
-  
-  d.train$Y <- as.integer(as.logical(d.train$Y))
-  if (is.na(number_of_rules)){
-    Optimal.po <- sirus.cv(data = d.train[, !(colnames(d.train) %in%  c("Y"))], 
-                           y=as.numeric(d.train$Y),
-                           type="classif", ncv=ncv)
-    Estimated_forest <- sirus.fit(data = d.train[, !(colnames(d.train) %in%  c("Y"))], 
-                                 y=as.numeric(d.train$Y),
-                                 type="classif", p0=Optimal.po$p0.pred)
-  } else {
-    Estimated_forest <- sirus.fit(data = d.train[, !(colnames(d.train) %in% c("Y"))], 
-                                 y=as.numeric(d.train$Y),
-                                 type="classif", num.rule=number_of_rules)
+Estimate_forests_with_Sirus <- function (Traindata,  number_of_rules){
+  # This function estimates random forest models for each bootstrap repliction 
+  # with the aim of decision rule generation
+  N_bootstrap <- length(Traindata)  
+  Estimated_Forests <- vector(mode = "list", length = N_bootstrap)
+  for (bs in 1: N_bootstrap){
+    print(bs)
+    Traindata[[bs]]$Y <- as.integer(as.logical(Traindata[[bs]]$Y))
+    Estimated_Forests[[bs]] <-sirus.fit(data = Traindata[[bs]]
+                                        [, !(colnames(Traindata[[bs]]) %in%  
+                                               c("ID", "Y"))]
+                                        , y=as.numeric(Traindata[[bs]]$Y),
+                                        type="classif", num.rule=number_of_rules)
   }
-return(Estimated_forest)}
-  
-Derive_rules_from_Sirus <- function (Estimated_forest, Year){
-  #This function retrieves and stores decision rules from an estimated forest
-  fname = paste0("DATA", Year, "_rules_sirus.csv")
-  write.csv2( sirus.print(Estimated_forest), fname)
-}    
-
-Derive_forest_results_Sirus <- function(sirus_model,train_data ,test_data, 
-                                        Model_Year, Data_Year, Type, 
-                                        prob_bound=0.5) {
-  # This function stores the confusion matrix and accuracy.
-  # Input is an estimated model and testdata.
-
-  # trick to ensure that train and test data have exactly the same structure
-  test_data <- rbind(train_data[1, ] , test_data)
-  test_data <- test_data[-1,]
-  # predict values for the test set
-  predictions <- data.frame(sirus.predict(sirus_model, 
-                                          test_data[,!(colnames(test_data) %in% c("Y"))]))
-  imputations <- ifelse(predictions > prob_bound, TRUE, FALSE)
-  # derive confusionmatrix
-  Confus <- confusionMatrix(as.factor(imputations), as.factor(test_data$Y))
-  Confustab <- Confus$table
-  Confusacc <- Confus$overall[1]
-  # store confusionmatrix
-  fname = paste0("DATA", Data_Year, "_confusionMatrix_", Type, "_Modelfrom_", 
-                 Model_Year ,".csv")
-  write.csv2(Confustab, fname)
-  #store accuracy
-  fname = paste0("DATA", Data_Year, "_accuracy_", Type, "_Modelfrom_", 
-                 Model_Year ,".csv")
-  write.csv2(Confusacc, fname)
+  return (Estimated_Forests)
 }
 
+Derive_rules_from_Sirus <- function (Estimated_forests, bs_rep= 1,Year){
+  #This function retrieves and stores decision rules from an estimated forest
+  fname = paste0("OUT", Year, "_rules_sirus.csv")
+  write.csv2( sirus.print(Estimated_forests[[bs_rep]]), fname)
+}    
+
+Save_ConfusionResults_Sirus <- function(Tree_models, Testdata, Model_Year, Data_Year, 
+                                        Type, prob_bound=0.5) {
+  # This function summarizes the confusion matrix and accuracy from a bootstrapprocedure
+  nrep <- length(Tree_models) #number of bootstrapreplications
+  #Create predictions and confusionmatrices for each bootstrapreplication
+  Predictions <- vector(mode = "list", length = nrep)
+  ConfusionMatrices <- vector(mode = "list", length = nrep)
+  for (bs in 1:nrep){
+    Predictions[[bs]] <- data.frame(sirus.predict(Tree_models[[bs]],
+                                                  Testdata[[bs]][,!(colnames(Testdata[[bs]]) 
+                                                                    %in%  c("ID", "Y"))]))
+    imputations <- ifelse(Predictions[[bs]][,1] > prob_bound, TRUE, FALSE)
+    ConfusionMatrices[[bs]]<- confusionMatrix(as.factor(imputations), as.factor(Testdata[[bs]]$Y))
+  }
+  #average confusionmatrix, underbound, upperbound
+  Confustab  <- lapply(ConfusionMatrices, function(x) {x$table})
+  Confusmean <- apply(simplify2array(Confustab), 1:2, mean)
+ 
+  #average accuracy, underbound, upperbound  
+  Accs   <-    simplify2array(lapply(ConfusionMatrices, function(x) {x$overall[1]}))
+  Accsmean <-  mean(Accs)  
+  AccsUnderb <- quantile(Accs, 0.025)
+  AccsUpperb <- quantile(Accs, 0.975)
+  AccsInterval <- cbind(AccsUnderb, Accsmean, AccsUpperb)
+  
+  #recall / sensitivity, averagem underbound upperbound
+  Recs   <-    simplify2array(lapply(ConfusionMatrices, function(x) {x$byClass[2]}))
+  Recsmean <-  mean(Recs)  
+  RecsUnderb <- quantile(Recs, 0.025)
+  RecsUpperb <- quantile(Recs, 0.975)
+  RecsInterval <- cbind(RecsUnderb, Recsmean, RecsUpperb)
+  
+  #save 
+  fname = paste0("OUT", Data_Year, "_confusionMatrix_", Type, "_Modelfrom_", Model_Year ,".csv")
+  write.csv2(Confusmean, fname)
+  fname = paste0("OUT", Data_Year, "_accuracy_", Type, "_Modelfrom_", Model_Year ,".csv")
+  write.csv2(AccsInterval, fname)
+  fname = paste0("OUT", Data_Year, "_recall_", Type, "_Modelfrom_", Model_Year ,".csv")
+  write.csv2(RecsInterval, fname)
+}
 
 ################################################################################
 #
@@ -350,7 +404,8 @@ C4 <- (1-Y23) * rbinom(5000, 1, 0.55) + Y23 * rbinom(5000, 1, 0.80)
 C5 <- (1-Y23) * rbinom(5000, 1, 0.10) + Y23 * rbinom(5000, 1, 0.01)
 
 # combine all data for 2023 into d23
-d23 <- data.frame(Y=as.factor(Y23), num.1=N1, num.2=N2, num.3=N3, num.4=N4, num.5=N5, num.6=N6, 
+# ID= identification number
+d23 <- data.frame(Y=as.factor(Y23), ID=seq(1,5000),num.1=N1, num.2=N2, num.3=N3, num.4=N4, num.5=N5, num.6=N6, 
                 num.7=N7, num.8=N8, num.9=N9, cat.1=as.factor(C1),cat.2=as.factor(C2), 
                 cat.3=as.factor(C3), cat.4=as.factor(C4), cat.5=as.factor(C5) )
 
@@ -377,18 +432,18 @@ C4 <- (1-Y24) * rbinom(6000, 1, 0.60) + Y24 * rbinom(6000, 1, 0.75)
 C5 <- (1-Y24) * rbinom(6000, 1, 0.15) + Y24 * rbinom(6000, 1, 0.01)
 
 # combine all data into d24
-d24 <- data.frame(Y=as.factor(Y24), num.1 = N1, num.2 = N2, num.3 = N3, num.4 = N4, num.5 = N5, 
+d24 <- data.frame(Y=as.factor(Y24), ID=seq(1, 6000), num.1 = N1, num.2 = N2, num.3 = N3, num.4 = N4, num.5 = N5, 
                   num.6 = N6, num.7 = N7, num.8 = N8, num.9 = N9, cat.1=as.factor(C1),
                   cat.2 = as.factor(C2), cat.3 = as.factor(C3), cat.4 = as.factor(C4), 
                   cat.5 = as.factor(C5))
 
-#create training and test sets
-isTrain23 <- createDataPartition(d23$Y, p = 0.8, list = FALSE)
-isTrain24 <- createDataPartition(d24$Y, p = 0.8, list = FALSE)
-d23.train <- d23[isTrain23, ]   
-d23.test  <- d23[-isTrain23, ]     
-d24.train <- d24[isTrain24, ]   
-d24.test <-  d24[-isTrain24, ]    
+#create train and test data for  bootstrap samples
+BS_traintest_23 <- Create_Bootstrap_traintest(d23, N_bootstrap)
+BS_traintest_24 <- Create_Bootstrap_traintest(d24, N_bootstrap)
+Traindata_23 <-BS_traintest_23$Traindata
+Traindata_24 <-BS_traintest_24$Traindata
+Testdata_23 <-BS_traintest_23$Testdata
+Testdata_24 <-BS_traintest_24$Testdata
 
 #change the directory to the outputdirectory
 setwd(outputdir)
@@ -397,124 +452,88 @@ setwd(outputdir)
 # Step 2: Decision Trees using rpart-package
 ################################################################################
 
-# estimate untuned trees
-tree23.untuned <- Estimate_tree(d23.train,  tuned_params=NA)
-tree24.untuned <- Estimate_tree(d24.train,  tuned_params=NA)
 
-# # Optional: Save results: tree plots, most important explanatory variables, confusion matrices and accuracy
-# # for untuned tree
-# # 2023
-# Derive_tree_results(tree_model=tree23.untuned, test_data=d23.test, Model_Year=2023, 
-#                     Data_Year=2023, Type= "tree_untuned", OnlyConfusionMatrixResults=FALSE)
-# # 2024
-# Derive_tree_results(tree_model=tree24.untuned, test_data=d24.test, Model_Year=2024, 
-#                     Data_Year=2024, Type= "tree_untuned", OnlyConfusionMatrixResults=FALSE)
-# # # results 2024 on estimated model 2023
-# Derive_tree_results(tree_model=tree23.untuned, test_data=d24.test, Model_Year=2023, 
-#                     Data_Year=2024, Type= "tree_untuned", OnlyConfusionMatrixResults=TRUE)
+# Estimate hyperparameters - this is done for the trainingsdata in the first bootstrapiteration
+Params23_tree <- Tune_Parameters_Tree(Traindata_23[[1]], maxit=200)
+Params24_tree <- Tune_Parameters_Tree(Traindata_24[[1]], maxit=200)
 
-#Tune parameters
-Params23_tree <- Tune_Parameters_Tree(d23.train, maxit=200)
-Params24_tree <- Tune_Parameters_Tree(d24.train, maxit=200)
+#Estimate trees
+Estimated_Trees_23 <- Estimate_trees(Traindata_23, Params23_tree, usePruning=TRUE)
+Estimated_Trees_24 <- Estimate_trees(Traindata_24, Params24_tree, usePruning=TRUE)
 
-# estimate tuned trees
-tree23.tuned <- Estimate_tree(d23.train, tuned_params=Params23_tree)
-tree24.tuned <- Estimate_tree(d24.train, tuned_params=Params24_tree)
-
-# # Optional: Save results: tree plots, most important explanatory variables, confusion matrices and accuracy
-# # for tuned tree
-# # 2023
-# Derive_tree_results(tree_model=tree23.tuned, test_data=d23.test, Model_Year=2023, Data_Year=2023, Type= "tree_tuned", OnlyConfusionMatrixResults=FALSE)
-# # 2024
-# Derive_tree_results(tree_model=tree24.tuned, test_data=d24.test, Model_Year=2024, Data_Year=2024, Type= "tree_tuned", OnlyConfusionMatrixResults=FALSE)
-# # results 2024 on estimated model 2023
-# Derive_tree_results(tree_model=tree23.tuned, test_data=d24.test, Model_Year=2023, Data_Year=2024, Type= "tree_tuned", OnlyConfusionMatrixResults=TRUE)
-
-# estimate pruned trees
-tree23.pruned <- Prune_Tree(tree23.tuned)
-tree24.pruned <- Prune_Tree(tree24.tuned)
-
-#Save results: tree plots, most important explanatory variables, confusion matrices and accuracy
+#Save results: tree plots, explanatory variables, confusion matrices and accuracy
 # 2023 
-Derive_tree_results(tree_model=tree23.pruned, test_data=d23.test, Model_Year=2023, 
-                    Data_Year=2023, Type= "tree_pruned", OnlyConfusionMatrixResults=FALSE)
+Derive_tree_results(Tree_models=Estimated_Trees_23, Testdata= Testdata_23,  
+                    Model_Year=2023, Data_Year=2023, Type= "tree_pruned", 
+                    OnlyConfusionMatrixResults=FALSE)
 # 2024
-Derive_tree_results(tree_model=tree24.pruned, test_data=d24.test, Model_Year=2024, 
-                    Data_Year=2024, Type= "tree_pruned", OnlyConfusionMatrixResults=FALSE)
+Derive_tree_results(Tree_models=Estimated_Trees_24, Testdata= Testdata_24, 
+                    Model_Year=2024, Data_Year=2024, Type= "tree_pruned", 
+                    OnlyConfusionMatrixResults=FALSE)
 # results 2024 on estimated model 2023
-Derive_tree_results(tree_model=tree23.pruned, test_data=d24.test, Model_Year=2023, 
-                    Data_Year=2024, Type= "tree_pruned", OnlyConfusionMatrixResults=TRUE)
+Derive_tree_results(Tree_models=Estimated_Trees_23, Testdata= Testdata_24, 
+                    Model_Year=2023, Data_Year=2024, Type= "tree_pruned", 
+                    OnlyConfusionMatrixResults=TRUE)
 
 ################################################################################
 # Step 3a: Random forests - randomForest package 
 ################################################################################
-# estimate unttuned forests
-forest23.untuned <- Estimate_forest(d23.train)
-forest24.untuned <- Estimate_forest(d24.train)
-
-#Optional: Save results:  most important explanatory variables, confusion matrices and accuracy
-# 2023
-# Derive_forest_results(train_data=d23.train, rf_model=forest23.untuned, test_data=d23.test, 
-#                       Model_Year=2023, Data_Year=2023, Type= "forest_untuned", 
-#                       OnlyConfusionMatrixResults=FALSE)
-# # 2024
-# Derive_forest_results(train_data=d24.train, rf_model=forest24.untuned, test_data=d24.test, 
-#                       Model_Year=2024, Data_Year=2024, Type= "forest_untuned", 
-#                       OnlyConfusionMatrixResults=FALSE)
-# # results 2024 on estimated model 2023
-# Derive_forest_results(train_data=d23.train, rf_model=forest23.untuned, test_data=d24.test, 
-#                       Model_Year=2023, Data_Year=2024, Type= "forest_untuned", 
-#                       OnlyConfusionMatrixResults=TRUE)
 
 #Tune parameters ...# FUNCTION takes some time!
-Params23_forest <- Tune_Parameters_Forest(d23.train, maxit=200)
-Params24_forest <- Tune_Parameters_Forest(d24.train, maxit=200)
+Params23_forest <- Tune_Parameters_Forest(Traindata_23[[1]], maxit=200)
+Params24_forest <- Tune_Parameters_Forest(Traindata_24[[1]], maxit=200)
 
-#estimate tuned forests
-forest23.tuned <- Estimate_forest(d23.train, Params23_forest)
-forest24.tuned <- Estimate_forest(d24.train, Params24_forest)
+#Estimate random forests
+Estimated_Forests_23 <- Estimate_forests(Traindata_23, Params23_forest)
+Estimated_Forests_24 <- Estimate_forests(Traindata_24, Params24_forest)
 
 #Save results:  most important explanatory variables, confusion matrices and accuracy
 # 2023
-Derive_forest_results(train_data=d23.train, rf_model=forest23.tuned, test_data=d23.test, 
+Derive_forest_results(Forest_models=Estimated_Forests_23, Testdata=Testdata_23, 
                       Model_Year=2023, Data_Year=2023, Type= "forest_tuned", 
-                      OnlyConfusionMatrixResults=FALSE)
+                      OnlyConfusionMatrixResults=FALSE, TargetType="class", 
+                      prob_bound=NA)
 # 2024
-Derive_forest_results(train_data=d24.train, rf_model=forest24.tuned, test_data=d24.test, 
+Derive_forest_results(Forest_models=Estimated_Forests_24, Testdata=Testdata_24, 
                       Model_Year=2024, Data_Year=2024, Type= "forest_tuned", 
-                      OnlyConfusionMatrixResults=FALSE)
-# results 2024 on estimated model 2023
-Derive_forest_results(train_data=d23.train, rf_model=forest23.tuned, test_data=d24.test, 
-                      Model_Year=2023, Data_Year=2024, Type= "forest_tuned", 
-                      OnlyConfusionMatrixResults=TRUE)
+                      OnlyConfusionMatrixResults=FALSE, TargetType="class", 
+                      prob_bound=NA)
 
-# Save results
-# alternative approach: first estimate probabilities - then derive imputations based on these probabilities. 
-# the "prob_bounds" are used to derive imputations from estimated probabilities.
-# lower than prob_bound means 0; higher means one
-# Below we consider a stringent variant. If the probability of correction is higher than 0.3 than a record is considered erroneous.
-Save_ConfusionMatrix_probabilities (train_data=d23.train,  rf_model=forest23.tuned,  test_data=d23.test, Model_Year=2023, Data_Year=2023,Type= "forest_tuned_stringent", prob_bound=0.3) 
-Save_ConfusionMatrix_probabilities (train_data=d24.train,  rf_model=forest24.tuned,  test_data=d24.test, Model_Year=2024, Data_Year=2024,Type= "forest_tuned_stringent", prob_bound=0.3) 
+# results 2024 on estimated model 2023
+Derive_forest_results(Forest_models=Estimated_Forests_23, Testdata=Testdata_24, 
+                      Model_Year=2023, Data_Year=2024, Type= "forest_tuned", 
+                      OnlyConfusionMatrixResults=TRUE, TargetType="class", 
+                      prob_bound=NA)
+
+# alternative approach: imputations based on estimated probabilities. 
+# Below we consider a stringent variant. If the probability of correction is higher than 0.3 
+# then a record is considered erroneous.
+Derive_forest_results(Forest_models=Estimated_Forests_23, Testdata=Testdata_23, 
+                      Model_Year=2023, Data_Year=2023, Type= "forest_prob", 
+                      OnlyConfusionMatrixResults=FALSE, TargetType="prob", 
+                      prob_bound=0.3)
+# 2024
+Derive_forest_results(Forest_models=Estimated_Forests_24, Testdata=Testdata_24, 
+                      Model_Year=2024, Data_Year=2024, Type= "forest_prob", 
+                      OnlyConfusionMatrixResults=FALSE, TargetType="prob", 
+                      prob_bound=0.3)
+
 
 ################################################################################
 # Step 3b: Random forests - Sinus package 
 ################################################################################
- 
-# estimate forest
-forest23.sirus <- Estimate_Forest_with_Sirus (d.train=d23.train)
-forest24.sirus <- Estimate_Forest_with_Sirus (d.train=d24.train)
 
-# derive rules from estimated forests
-Derive_rules_from_Sirus (forest23.sirus, 2023)
-Derive_rules_from_Sirus (forest24.sirus, 2024)
+# estimate forest
+Estimated_Sirus_23  <- Estimate_forests_with_Sirus (Traindata_23, number_of_rules=5)
+Estimated_Sirus_24  <- Estimate_forests_with_Sirus (Traindata_24, number_of_rules=5)
+
+# derive rules from estimated forests --choose one of the bootstrapreplicates
+Derive_rules_from_Sirus (Estimated_Sirus_23, 1, 2023)
+Derive_rules_from_Sirus (Estimated_Sirus_24, 1, 2024)
 
 #Save results - derive confusion matrix - store matrix and accuracy  
 # 2023
-Derive_forest_results_Sirus(sirus_model = forest23.sirus, train_data = d23.train,  test_data = d23.test, Model_Year=2023, Data_Year=2023, Type= "forest_sirus")
+Save_ConfusionResults_Sirus(Tree_models = Estimated_Sirus_23, Testdata = Testdata_23, Model_Year=2023, Data_Year=2023, Type= "forest_sirus")
 #2024
-Derive_forest_results_Sirus(sirus_model = forest24.sirus, train_data = d24.train,  test_data = d24.test, Model_Year=2024, Data_Year=2024, Type= "forest_sirus")
-# model 2023 applied on 2024...
-Derive_forest_results_Sirus(sirus_model = forest23.sirus, train_data = d23.train,  test_data = d24.test, Model_Year=2023, Data_Year=2024, Type= "forest_sirus")
-
-
+Save_ConfusionResults_Sirus(Tree_models = Estimated_Sirus_24, Testdata = Testdata_24, Model_Year=2024, Data_Year=2024, Type= "forest_sirus")
 
