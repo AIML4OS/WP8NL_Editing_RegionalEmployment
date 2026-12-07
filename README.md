@@ -42,8 +42,8 @@ Step 1:   Reading and preparing data. The data is the raw response of the region
           survey on Employment for two years: 2023 and 2024. 
           Bootstrap samples are derived here and split into train and testsets. The test set contains all out-of-bag observations.
 
-Step 2:   Application of decision trees, random forests and SIRUS for the bootstrap replications
-          Contains functions for model estimation, parameter tuning, evaluation of results 
+Step 2:   Functions for decision trees, random forests and SIRUS;
+          for model estimation, parameter tuning, evaluation of results 
 
 Step 3:   Simulation of data and application of the previous functions
 
