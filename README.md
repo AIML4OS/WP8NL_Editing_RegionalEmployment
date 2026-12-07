@@ -1,5 +1,5 @@
 This script provides the R-code for Machine Learning methods to predict whether or a not a record should be corrected.
-Contribution of Statics Netherlands to Workpackage 8 of AIML4OS.
+Contribution of Statistics Netherlands to Workpackage 8 of AIML4OS.
 
 
 # Purpose 
